@@ -138,3 +138,11 @@ Commits follow [Conventional Commits](https://www.conventionalcommits.org/) — 
 ## License
 
 MIT — see [LICENSE](https://github.com/gaussia-labs/pyboltzmann/blob/master/LICENSE).
+
+### Large registry transfers
+
+Disk-backed OCI pulls stream into a temporary file, verify SHA-256 before publication
+and unpack module members incrementally. Memory stores still use bytes. On registries
+supporting chunked uploads, pass `upload_chunk_size=16 * 1024 * 1024` to
+`OrasRegistryClient` to use POST/PATCH/PUT for larger layers. Single PUT remains
+the default. Interrupted uploads must be retried from the start.
