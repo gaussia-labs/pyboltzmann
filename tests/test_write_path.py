@@ -578,3 +578,39 @@ class TestResolve:
         assert brain.store.has(orphan.block_id)
         with pytest.raises(Exception, match="not in any installed composition"):
             brain.resolve(orphan.block_id)
+
+
+def test_file_and_stream_registration(tmp_path: Path, request_: RegistrationRequest) -> None:
+    from io import BytesIO
+
+    class Bounded(BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            assert 0 < size <= 1024 * 1024
+            return super().read(size)
+
+    disk = Brain.open(tmp_path / "brain", actor=CURATOR)
+    path = tmp_path / "lecture.pdf"
+    path.write_bytes(PDF)
+    result = disk.register_file(path, request_, max_bytes=len(PDF))
+    assert result.block_id == Brain(MemoryBlockStore(), actor=CURATOR).register(PDF, request_).block_id
+    assert disk.register_stream(Bounded(PDF), request_).duplicate
+    assert disk.verify()
+    with pytest.raises(ValueError, match="max_bytes"):
+        disk.register_stream(Bounded(PDF), request_, max_bytes=len(PDF) - 1)
+    assert not list((tmp_path / "brain").rglob(".tmp-*"))
+
+
+def test_interrupted_registration(tmp_path: Path, request_: RegistrationRequest) -> None:
+    from io import BytesIO
+
+    class Interrupted(BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            if self.tell():
+                raise OSError("interrupted")
+            return super().read(size)
+
+    disk = Brain.open(tmp_path / "brain", actor=CURATOR)
+    with pytest.raises(OSError, match="interrupted"):
+        disk.register_stream(Interrupted(PDF), request_)
+    assert not list((tmp_path / "brain").rglob(".tmp-*"))
+    assert not disk.register_stream(BytesIO(PDF), request_).duplicate

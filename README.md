@@ -146,3 +146,16 @@ and unpack module members incrementally. Memory stores still use bytes. On regis
 supporting chunked uploads, pass `upload_chunk_size=16 * 1024 * 1024` to
 `OrasRegistryClient` to use POST/PATCH/PUT for larger layers. Single PUT remains
 the default. Interrupted uploads must be retried from the start.
+
+### Registering large originals
+
+On a disk-backed brain use `brain.register_file(path, request, max_bytes=limit)`
+or `brain.register_stream(binary_reader, request, max_bytes=limit)`. The reader
+stays open for its caller. The OCI store computes the digest while writing a
+temporary file and publishes the blob only after a complete read. An optional
+expected digest on `store.put_stream` is always checked. Use
+`with store.open_blob(digest) as reader` for verified reads.
+
+The streaming API limits legacy whole-buffer normalizers and non-OCI stores to
+16 MiB. For larger originals omit normalization and process a separate derived
+rendition. Existing `register(bytes, request)` callers retain their behavior.
