@@ -35,7 +35,7 @@ from boltzmann.module.composition import Composition
 from boltzmann.module.module import Module
 from boltzmann.module.snapshot import Snapshot
 from boltzmann.store.base import BlockStore
-from boltzmann.store.oci_layout import OciLayoutStore
+from boltzmann.store.oci_layout import LayerSink, OciLayoutStore
 
 COMPOSITION_ENTRY = "composition.json"
 
@@ -126,24 +126,49 @@ def pack_module(module: Module) -> bytes:
         DistributionError: If a block the composition names cannot be read, because a layer that
             shipped an unresolvable block would name knowledge the consumer could never verify.
     """
-    raw = io.BytesIO()
-    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as archive:
+    compressed = io.BytesIO()
+    pack_module_to(module, compressed)
+    return compressed.getvalue()
+
+
+def _add_blob(archive: tarfile.TarFile, name: str, store: BlockStore, digest: Digest) -> None:
+    if isinstance(store, OciLayoutStore):
+        with store.open_verified(digest) as reader:
+            size = reader.seek(0, 2)
+            reader.seek(0)
+            _add_reader(archive, name, reader, size)
+    else:
+        _add(archive, name, store.get_bytes(digest))
+
+
+def pack_module_to(module: Module, destination: LayerSink) -> None:
+    """Write a deterministic layer without materializing either archive in RAM."""
+    with (
+        gzip.GzipFile(filename="", fileobj=destination, mode="wb", compresslevel=GZIP_LEVEL, mtime=0) as stream,
+        tarfile.open(fileobj=stream, mode="w|", format=tarfile.PAX_FORMAT) as archive,
+    ):
         _add(archive, COMPOSITION_ENTRY, module.composition.document())
         for digest in required_blobs(module):
             try:
-                payload = module.store.get_bytes(digest)
+                _add_blob(archive, f"{BLOB_PREFIX}{digest.hex}", module.store, digest)
             except Exception as error:
                 raise DistributionError(
                     f"cannot pack the {module.memory_type.value} module: {digest.short} is named by the "
                     f"composition but cannot be read ({error})"
                 ) from error
-            _add(archive, f"{BLOB_PREFIX}{digest.hex}", payload)
 
-    compressed = io.BytesIO()
-    # mtime=0 so the gzip header carries no timestamp.
-    with gzip.GzipFile(fileobj=compressed, mode="wb", compresslevel=GZIP_LEVEL, mtime=0) as stream:
-        stream.write(raw.getvalue())
-    return compressed.getvalue()
+
+def pack_stored_history(
+    store: BlockStore, snapshots: Iterable[OciDigest], compositions: Iterable[OciDigest], destination: LayerSink
+) -> None:
+    """Stream historical documents by digest, preserving the original archive order."""
+    with (
+        gzip.GzipFile(filename="", fileobj=destination, mode="wb", compresslevel=GZIP_LEVEL, mtime=0) as stream,
+        tarfile.open(fileobj=stream, mode="w|", format=tarfile.PAX_FORMAT) as archive,
+    ):
+        for prefix, entries in ((SNAPSHOT_PREFIX, snapshots), (COMPOSITION_PREFIX, compositions)):
+            for digest in sorted(set(entries), key=lambda value: value.hex):
+                _add_blob(archive, f"{prefix}{digest.hex}", store, digest)
 
 
 def pack_history(documents: Iterable[bytes], compositions: Iterable[bytes] = ()) -> bytes:
@@ -253,14 +278,18 @@ def unpack_history(data: bytes, store: BlockStore, max_size: int | None = None) 
 
 def _add(archive: tarfile.TarFile, name: str, payload: bytes) -> None:
     """Append one entry with every variable field pinned."""
+    _add_reader(archive, name, io.BytesIO(payload), len(payload))
+
+
+def _add_reader(archive: tarfile.TarFile, name: str, reader: BinaryIO, size: int) -> None:
     info = tarfile.TarInfo(name=name)
-    info.size = len(payload)
+    info.size = size
     info.mtime = 0
     info.mode = 0o644
     info.uid = info.gid = 0
     info.uname = info.gname = ""
     info.type = tarfile.REGTYPE
-    archive.addfile(info, io.BytesIO(payload))
+    archive.addfile(info, reader)
 
 
 def _inflate(data: bytes, limit: int) -> bytes:

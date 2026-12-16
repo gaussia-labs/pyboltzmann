@@ -1555,3 +1555,75 @@ class TestVerificationPolicyOnPull:
             "proposal",
             verification=VerificationPolicy(allow_propose_head=True),
         )
+
+
+def test_streamed_archive_matches_legacy_bytes(tmp_path: Path, request_: RegistrationRequest) -> None:
+    from boltzmann.distribution.layers import BLOB_PREFIX, COMPOSITION_ENTRY, GZIP_LEVEL, _add, pack_module_to
+
+    brain = seeded(tmp_path / "brain", request_)
+    module = brain.module(MemoryType.CANONICAL)
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as archive:
+        _add(archive, COMPOSITION_ENTRY, module.composition.document())
+        for digest in required_blobs(module):
+            _add(archive, BLOB_PREFIX + digest.hex, module.store.get_bytes(digest))
+    legacy = io.BytesIO()
+    with gzip.GzipFile(fileobj=legacy, mode="wb", compresslevel=GZIP_LEVEL, mtime=0) as out:
+        out.write(raw.getvalue())
+    path = tmp_path / "non-deterministic-name"
+    with path.open("wb") as dest:
+        pack_module_to(module, dest)
+    assert path.read_bytes() == legacy.getvalue()
+
+
+def test_interrupted_pack_leaves_no_layer(tmp_path: Path) -> None:
+    from boltzmann.store.oci_layout import LayerSink, OciLayoutStore
+
+    def fail(output: LayerSink) -> None:
+        output.write(b"partial")
+        raise OSError("disk full")
+
+    store = OciLayoutStore(tmp_path)
+    with pytest.raises(OSError, match="disk full"):
+        store.put_generated(fail)
+    assert not list(store.blobs_dir.iterdir())
+
+
+def test_stored_history_matches_legacy_archive(tmp_path: Path) -> None:
+    from boltzmann.distribution.layers import pack_stored_history
+    from boltzmann.identity.digest import OciDigest
+    from boltzmann.store.oci_layout import OciLayoutStore
+
+    store = OciLayoutStore(tmp_path)
+    snapshots = [b"second", b"first", b"first"]
+    compositions = [b"module" * 10000, b"another module", b"another module"]
+    expected = pack_history(snapshots, compositions)
+    snapshot_refs = [store.put_bytes(item) for item in snapshots]
+    composition_refs = [store.put_bytes(item) for item in compositions]
+    digest, size = store.put_generated(
+        lambda output: pack_stored_history(store, reversed(snapshot_refs), composition_refs, output)
+    )
+    assert size == len(expected)
+    assert digest == OciDigest.of(expected)
+    assert store.get_bytes(digest) == expected
+
+
+def test_generated_layer_does_not_reread_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from boltzmann.identity.digest import OciDigest
+    from boltzmann.store.oci_layout import LayerSink, OciLayoutStore
+
+    store = OciLayoutStore(tmp_path)
+
+    def generate(output: LayerSink) -> None:
+        output.write(b"first")
+        output.flush()
+        output.write(b"second")
+
+    def refuse_read(*args: object, **kwargs: object) -> None:
+        pytest.fail("generated layer was reopened for hashing")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", refuse_read)
+        digest, size = store.put_generated(generate)
+    assert (digest, size) == (OciDigest.of(b"firstsecond"), 11)
+    assert store.get_bytes(digest) == b"firstsecond"

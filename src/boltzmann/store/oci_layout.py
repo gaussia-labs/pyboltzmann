@@ -25,13 +25,14 @@ are views that can be rebuilt, not content that a root commits to.
 
 from __future__ import annotations
 
+import collections.abc
 import hashlib
 import json
 import tempfile
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Protocol
 
 from boltzmann.exceptions import BlockIntegrityError, BlockNotFoundError, BlockTombstonedError, ModuleError
 from boltzmann.identity.digest import Digest, OciDigest
@@ -49,6 +50,33 @@ INDEX_FILE = "index.json"
 BLOBS_DIR = "blobs"
 SIDECAR_DIR = "boltzmann"
 TOMBSTONES_FILE = "tombstones.json"
+
+
+class LayerSink(Protocol):
+    """The append-only interface used by gzip when generating OCI layers."""
+
+    def write(self, data: bytes, /) -> int: ...
+    def flush(self) -> None: ...
+
+
+class _LayerWriter:
+    """Append-only output for generated layers. Hash exactly the bytes accepted by the file."""
+
+    def __init__(self, output: LayerSink) -> None:
+        self.output = output
+        self.digest = hashlib.sha256()
+        self.size = 0
+
+    def write(self, data: bytes) -> int:
+        count = self.output.write(data)
+        if count != len(data):
+            raise OSError("short write while staging a generated layer")
+        self.digest.update(data)
+        self.size += count
+        return count
+
+    def flush(self) -> None:
+        self.output.flush()
 
 
 class OciLayoutStore(AbstractBlockStore):
@@ -163,6 +191,20 @@ class OciLayoutStore(AbstractBlockStore):
 
     def _path_for(self, digest: Digest) -> Path:
         return self.blobs_dir / digest.hex
+
+    def put_generated(self, write: collections.abc.Callable[[LayerSink], None]) -> tuple[OciDigest, int]:
+        """Hash a generated layer while writing it, then atomically publish the closed file."""
+        with tempfile.NamedTemporaryFile(dir=self.blobs_dir, prefix=".tmp-", delete=False) as output:
+            scratch = Path(output.name)
+            try:
+                writer = _LayerWriter(output)
+                write(writer)
+                output.close()
+                digest = OciDigest.from_raw(writer.digest.digest())
+                scratch.replace(self._path_for(digest))
+                return digest, writer.size
+            finally:
+                scratch.unlink(missing_ok=True)
 
     def put_bytes(self, data: bytes) -> OciDigest:
         """
