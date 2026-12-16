@@ -29,6 +29,7 @@ import logging
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -99,7 +100,14 @@ from boltzmann.catalog import (
 )
 from boltzmann.catalog_core import CATALOG_DUPLICATE
 from boltzmann.constants import PROTOCOL_VERSION
-from boltzmann.distribution.layers import pack_history, pack_module, unpack_history, unpack_layer
+from boltzmann.distribution.layers import (
+    pack_history,
+    pack_module,
+    pack_module_to,
+    pack_stored_history,
+    unpack_history,
+    unpack_layer,
+)
 from boltzmann.distribution.manifest import (
     BrainManifest,
     Descriptor,
@@ -4337,10 +4345,13 @@ class Brain:
         schema_versions = {}
         for memory_type in published:
             module = self.module(memory_type)
-            payload = pack_module(module)
-            digest = self.store.put_bytes(payload)
+            if isinstance(self.store, OciLayoutStore):
+                digest, size = self.store.put_generated(partial(pack_module_to, module))
+            else:
+                payload = pack_module(module)
+                digest, size = self.store.put_bytes(payload), len(payload)
             reference = self._snapshot.modules[memory_type]
-            layers.append(Descriptor.for_module(reference, digest, len(payload)))
+            layers.append(Descriptor.for_module(reference, digest, size))
             # Declared on the manifest so a consumer can decide whether it has the schemas for this
             # brain before fetching a layer. Read from the blocks rather than from the registry: what
             # matters is what this artifact actually contains, not what this SDK happens to implement.
@@ -4747,22 +4758,27 @@ class Brain:
         few hundred bytes per version, against module layers that carry the knowledge itself.
         """
         documents = []
-        compositions: dict[str, bytes] = {}
+        compositions: dict[str, OciDigest] = {}
         for digest in sorted(self.reachable_history(), key=lambda value: value.hex):
             if not self.store.is_resolvable(digest):
                 continue
             raw = self.store.get_bytes(digest)
-            documents.append(raw)
+            documents.append(digest)
             # The compositions each historical snapshot references travel too: without them a
             # consumer can verify an old version but never reopen or *difference* it, and the
             # required-scope computation is a difference (paper Section 8.5). Only what is still
             # resolvable goes -- a pruned composition is gone here as well as there.
             for reference in Snapshot.from_document(raw).modules.values():
                 if reference.composition.hex not in compositions and self.store.is_resolvable(reference.composition):
-                    compositions[reference.composition.hex] = self.store.get_bytes(reference.composition)
+                    compositions[reference.composition.hex] = reference.composition
         if not documents:
             return None
-        payload = pack_history(documents, compositions.values())
+        if isinstance(self.store, OciLayoutStore):
+            digest, size = self.store.put_generated(
+                lambda output: pack_stored_history(self.store, documents, compositions.values(), output)
+            )
+            return Descriptor.for_history(digest, size, len(documents))
+        payload = pack_history(map(self.store.get_bytes, documents), map(self.store.get_bytes, compositions.values()))
         return Descriptor.for_history(self.store.put_bytes(payload), len(payload), len(documents))
 
     def _pack_index(self, memory_type: MemoryType, reference: ModuleRef) -> Descriptor | None:
@@ -4789,7 +4805,11 @@ class Brain:
                 f"the {memory_type.value} snapshot binds travelling index {reference.index_digest.short}, "
                 "but its payload is not resolvable in this store"
             )
-        payload = self.store.get_bytes(reference.index_digest)
+        if isinstance(self.store, OciLayoutStore):
+            with self.store.open_verified(reference.index_digest) as reader:
+                index_size = reader.seek(0, 2)
+        else:
+            index_size = len(self.store.get_bytes(reference.index_digest))
         assert reference.embedding_model is not None
         annotations = {
             ANNOTATION_MEMORY_TYPE: memory_type.value,
@@ -4800,7 +4820,7 @@ class Brain:
         return Descriptor(
             media_type=VECTOR_INDEX_MEDIA_TYPE,
             digest=reference.index_digest,
-            size=len(payload),
+            size=index_size,
             annotations=annotations,
         )
 

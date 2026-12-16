@@ -25,13 +25,14 @@ are views that can be rebuilt, not content that a root commits to.
 
 from __future__ import annotations
 
+import collections.abc
 import hashlib
 import json
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, cast
 
 from boltzmann.exceptions import BlockIntegrityError, BlockNotFoundError, BlockTombstonedError, ModuleError
 from boltzmann.identity.digest import Digest, OciDigest
@@ -163,6 +164,21 @@ class OciLayoutStore(AbstractBlockStore):
 
     def _path_for(self, digest: Digest) -> Path:
         return self.blobs_dir / digest.hex
+
+    def put_generated(self, write: collections.abc.Callable[[BinaryIO], None]) -> tuple[OciDigest, int]:
+        """Stage a generated layer next to the destination, hashing in bounded reads."""
+        with tempfile.NamedTemporaryFile(dir=self.blobs_dir, prefix=".tmp-", delete=False) as output:
+            scratch = Path(output.name)
+            try:
+                write(cast(BinaryIO, output))
+                output.close()
+                with scratch.open("rb") as reader:
+                    digest = OciDigest.from_raw(hashlib.file_digest(reader, "sha256").digest())
+                size = scratch.stat().st_size
+                scratch.replace(self._path_for(digest))
+                return digest, size
+            finally:
+                scratch.unlink(missing_ok=True)
 
     def put_bytes(self, data: bytes) -> OciDigest:
         """

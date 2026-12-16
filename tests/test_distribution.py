@@ -1555,3 +1555,37 @@ class TestVerificationPolicyOnPull:
             "proposal",
             verification=VerificationPolicy(allow_propose_head=True),
         )
+
+
+def test_streamed_archive_matches_legacy_bytes(tmp_path: Path, request_: RegistrationRequest) -> None:
+    from boltzmann.distribution.layers import BLOB_PREFIX, COMPOSITION_ENTRY, GZIP_LEVEL, _add, pack_module_to
+
+    brain = seeded(tmp_path / "brain", request_)
+    module = brain.module(MemoryType.CANONICAL)
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as archive:
+        _add(archive, COMPOSITION_ENTRY, module.composition.document())
+        for digest in required_blobs(module):
+            _add(archive, BLOB_PREFIX + digest.hex, module.store.get_bytes(digest))
+    legacy = io.BytesIO()
+    with gzip.GzipFile(fileobj=legacy, mode="wb", compresslevel=GZIP_LEVEL, mtime=0) as out:
+        out.write(raw.getvalue())
+    path = tmp_path / "non-deterministic-name"
+    with path.open("wb") as dest:
+        pack_module_to(module, dest)
+    assert path.read_bytes() == legacy.getvalue()
+
+
+def test_interrupted_pack_leaves_no_layer(tmp_path: Path) -> None:
+    from typing import BinaryIO
+
+    from boltzmann.store.oci_layout import OciLayoutStore
+
+    def fail(output: BinaryIO) -> None:
+        output.write(b"partial")
+        raise OSError("disk full")
+
+    store = OciLayoutStore(tmp_path)
+    with pytest.raises(OSError, match="disk full"):
+        store.put_generated(fail)
+    assert not list(store.blobs_dir.iterdir())
