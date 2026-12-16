@@ -36,6 +36,7 @@ from boltzmann.distribution.media_types import (
     REFERRERS_TAG_PREFIX,
     SIGNATURE_MEDIA_TYPE,
 )
+from boltzmann.distribution.uploads import UploadJournal, upload
 from boltzmann.exceptions import DistributionError, ReferenceNotFoundError
 from boltzmann.identity.digest import OciDigest
 from boltzmann.identity.serialization import canonicalize
@@ -77,7 +78,12 @@ class OrasRegistryClient:
     """
 
     def __init__(
-        self, insecure: bool = False, registry: Any | None = None, *, upload_chunk_size: int | None = None
+        self,
+        insecure: bool = False,
+        registry: Any | None = None,
+        *,
+        upload_chunk_size: int | None = None,
+        upload_journal: UploadJournal | None = None,
     ) -> None:
         """
         Build a client.
@@ -86,10 +92,12 @@ class OrasRegistryClient:
             insecure (bool): Whether to allow plain HTTP.
             registry (Any | None): An already-configured ORAS ``Registry``, for callers that handled
                 authentication themselves. Defaults to a fresh one.
+            upload_journal: Optional per-publisher progress for UUID-based registry uploads.
             upload_chunk_size: Enable chunked uploads above this many bytes on compatible registries.
         """
         if upload_chunk_size is not None and upload_chunk_size <= 0:
             raise ValueError("upload_chunk_size must be positive")
+        self.upload_journal = upload_journal
         self.upload_chunk_size = upload_chunk_size
         self.insecure = insecure
         self._registry = registry
@@ -109,6 +117,8 @@ class OrasRegistryClient:
             username (str): Account name.
             password (str): Password or token.
         """
+        if self.upload_journal is not None and self.upload_journal.owner != username:
+            raise DistributionError("upload journal belongs to a different publisher")
         self.registry.login(username=username, password=password)
 
     async def resolve(self, reference: str, tag: str) -> BrainManifest:
@@ -321,7 +331,12 @@ class OrasRegistryClient:
             layer = descriptor.model_dump(mode="json", by_alias=True, exclude_defaults=False, exclude_none=True)
             if not descriptor.annotations:
                 layer.pop("annotations", None)
+            checkpoint = (
+                self.upload_journal.checkpoint(reference, str(descriptor.digest)) if self.upload_journal else None
+            )
             if self.registry.blob_exists(layer, container):
+                if checkpoint is not None:
+                    checkpoint.unlink(missing_ok=True)
                 continue
             with self._as_file(descriptor, store) as path:
                 # After the existence check, because that is a read and would leave a read-scoped token
@@ -329,6 +344,17 @@ class OrasRegistryClient:
                 self._authorize_write(reference)
                 options = {}
                 if self.upload_chunk_size and descriptor.size > self.upload_chunk_size:
+                    if checkpoint is not None:
+                        upload(
+                            self.registry,
+                            reference,
+                            Path(path),
+                            str(descriptor.digest),
+                            descriptor.size,
+                            self.upload_chunk_size,
+                            checkpoint,
+                        )
+                        continue
                     options = {"do_chunked": True, "chunk_size": self.upload_chunk_size}
                 response = self.registry.upload_blob(str(path), container, layer, **options)
             if response.status_code not in OK_STATUSES:
