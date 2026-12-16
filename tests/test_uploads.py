@@ -93,3 +93,58 @@ def test_login_cannot_change_the_journal_principal(tmp_path: Path) -> None:
     client = OrasRegistryClient(upload_chunk_size=4, upload_journal=UploadJournal(tmp_path, "alice"))
     with pytest.raises(DistributionError, match="publisher"):
         client.login("bob", "test")
+
+
+async def test_lost_acknowledgment_on_distribution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Set PYBOLTZMANN_TEST_REGISTRY_PORT to a disposable loopback registry:3 port."""
+    import os
+    from urllib.error import HTTPError
+    from urllib.request import urlopen
+
+    from boltzmann.blocks.provenance import Actor, ActorKind
+    from boltzmann.brain import Brain
+    from boltzmann.distribution.oras_client import OrasRegistryClient
+    from boltzmann.ingest.register import RegistrationRequest
+
+    port = os.getenv("PYBOLTZMANN_TEST_REGISTRY_PORT")
+    if not port:
+        pytest.skip("requires a disposable local registry")
+    reference = f"127.0.0.1:{int(port)}/smoke/{uuid4().hex}"
+    chunk = 4 << 20
+    actor = Actor(id="fixture@example.org", kind=ActorKind.HUMAN)
+    brain = Brain.open(tmp_path / "publisher", actor=actor)
+    brain.register(os.urandom(9 << 20), RegistrationRequest(media_type="application/octet-stream", actor=actor))
+    journal = UploadJournal(tmp_path / "sessions", actor.id)
+    patches: list[str] = []
+
+    def client() -> OrasRegistryClient:
+        transport = OrasRegistryClient(insecure=True, upload_chunk_size=chunk, upload_journal=journal)
+        send = transport.registry.do_request
+
+        def intercept(url: str, method: str, **kwargs: Any) -> Any:
+            response = send(url, method, **kwargs)
+            if method == "PATCH":
+                assert response.status_code == 202
+                patches.append(kwargs["headers"]["Content-Range"])
+                if len(patches) == 2:
+                    raise ConnectionError("lost acknowledgment")
+            return response
+
+        monkeypatch.setattr(transport.registry, "do_request", intercept)
+        return transport
+
+    with pytest.raises(ConnectionError, match="lost acknowledgment"):
+        await brain.push(client(), reference, "v1")
+    (checkpoint,) = journal.directory.iterdir()
+    assert checkpoint.read_text().split()[1] == str(chunk)
+    host, name = reference.split("/", 1)
+    with pytest.raises(HTTPError) as missing:
+        urlopen(f"http://{host}/v2/{name}/manifests/v1", timeout=5)
+    assert missing.value.code == 404
+    await brain.push(client(), reference, "v1")
+    assert [int(r.split("-")[0]) for r in patches] == [0, chunk, 2 * chunk]
+    assert not list(journal.directory.iterdir())
+    consumer = Brain.open(tmp_path / "consumer", actor=actor)
+    await consumer.pull(OrasRegistryClient(insecure=True), reference, "v1")
+    assert consumer.verify()
+    assert consumer.snapshot().digest == brain.snapshot().digest
