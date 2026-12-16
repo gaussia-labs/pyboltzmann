@@ -95,11 +95,13 @@ def test_login_cannot_change_the_journal_principal(tmp_path: Path) -> None:
         client.login("bob", "test")
 
 
-async def test_lost_acknowledgment_on_distribution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_lost_acknowledgment_on_distribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
     """Set PYBOLTZMANN_TEST_REGISTRY_PORT to a disposable loopback registry:3 port."""
     import os
-    from urllib.error import HTTPError
-    from urllib.request import urlopen
+
+    import requests
 
     from boltzmann.blocks.provenance import Actor, ActorKind
     from boltzmann.brain import Brain
@@ -119,6 +121,7 @@ async def test_lost_acknowledgment_on_distribution(tmp_path: Path, monkeypatch: 
 
     def client() -> OrasRegistryClient:
         transport = OrasRegistryClient(insecure=True, upload_chunk_size=chunk, upload_journal=journal)
+        request.addfinalizer(transport.registry.session.close)
         send = transport.registry.do_request
 
         def intercept(url: str, method: str, **kwargs: Any) -> Any:
@@ -127,6 +130,7 @@ async def test_lost_acknowledgment_on_distribution(tmp_path: Path, monkeypatch: 
                 assert response.status_code == 202
                 patches.append(kwargs["headers"]["Content-Range"])
                 if len(patches) == 2:
+                    response.close()
                     raise ConnectionError("lost acknowledgment")
             return response
 
@@ -138,13 +142,14 @@ async def test_lost_acknowledgment_on_distribution(tmp_path: Path, monkeypatch: 
     (checkpoint,) = journal.directory.iterdir()
     assert checkpoint.read_text().split()[1] == str(chunk)
     host, name = reference.split("/", 1)
-    with pytest.raises(HTTPError) as missing:
-        urlopen(f"http://{host}/v2/{name}/manifests/v1", timeout=5)
-    assert missing.value.code == 404
+    with requests.get(f"http://{host}/v2/{name}/manifests/v1", timeout=5) as missing:
+        assert missing.status_code == 404
     await brain.push(client(), reference, "v1")
     assert [int(r.split("-")[0]) for r in patches] == [0, chunk, 2 * chunk]
     assert not list(journal.directory.iterdir())
     consumer = Brain.open(tmp_path / "consumer", actor=actor)
-    await consumer.pull(OrasRegistryClient(insecure=True), reference, "v1")
+    reader = OrasRegistryClient(insecure=True)
+    request.addfinalizer(reader.registry.session.close)
+    await consumer.pull(reader, reference, "v1")
     assert consumer.verify()
     assert consumer.snapshot().digest == brain.snapshot().digest
