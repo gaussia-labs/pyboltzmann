@@ -26,11 +26,11 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -2227,10 +2227,60 @@ class Brain:
         blob = self.store.put_bytes(data)
         view, normalization = self._normalize(data, request)
 
+        return self._register_blob(blob, len(data), request, view, normalization)
+
+    def register_file(
+        self, path: Path, request: RegistrationRequest, *, max_bytes: int | None = None
+    ) -> RegistrationResult:
+        """Register a regular file. Check the limit before and during reading."""
+        if not path.is_file():
+            raise ValueError("expected a regular file")
+        if max_bytes is not None and path.stat().st_size > max_bytes:
+            raise ValueError("source exceeds max_bytes")
+        with path.open("rb") as source:
+            return self.register_stream(source, request, max_bytes=max_bytes)
+
+    def register_stream(
+        self, source: BinaryIO, request: RegistrationRequest, *, max_bytes: int | None = None
+    ) -> RegistrationResult:
+        """Register a bounded stream without closing the caller's file object.
+
+        Legacy normalizers and stores with no streaming API are limited to 16 MiB.
+        """
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("negative max_bytes")
+        buffered = request.normalize_with is not None or not isinstance(self.store, OciLayoutStore)
+        size = 0
+
+        def chunks() -> Iterator[bytes]:
+            nonlocal size
+            while chunk := source.read(1024 * 1024):
+                size += len(chunk)
+                if max_bytes is not None and size > max_bytes:
+                    raise ValueError("source exceeds max_bytes")
+                if buffered and size > 16 * 1024 * 1024:
+                    raise ProtocolError(
+                        "this normalizer or store requires full bytes and exceeds the 16 MiB buffer limit"
+                    )
+                yield chunk
+
+        if request.normalize_with is not None or not isinstance(self.store, OciLayoutStore):
+            return self.register(b"".join(chunks()), request)
+        digest = self.store.put_stream(chunks())
+        return self._register_blob(digest, size, request, None, None)
+
+    def _register_blob(
+        self,
+        blob: OciDigest,
+        size: int,
+        request: RegistrationRequest,
+        view: NormalizedView | None,
+        normalization: NormalizationRecord | None,
+    ) -> RegistrationResult:
         block = CanonicalBlock(
             blob=blob,
             media_type=request.media_type,
-            size=len(data),
+            size=size,
             normalized_view=view,
         )
 

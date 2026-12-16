@@ -29,7 +29,7 @@ import hashlib
 import json
 import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -186,7 +186,7 @@ class OciLayoutStore(AbstractBlockStore):
         scratch.replace(target)
         return digest
 
-    def put_stream(self, chunks: Iterator[bytes], expected: OciDigest) -> OciDigest:
+    def put_stream(self, chunks: Iterator[bytes], expected: OciDigest | None = None) -> OciDigest:
         """Publish a verified object atomically, discarding partial downloads."""
         digest = hashlib.sha256()
         with tempfile.NamedTemporaryFile(dir=self.blobs_dir, prefix=".tmp-", delete=False) as output:
@@ -197,12 +197,21 @@ class OciLayoutStore(AbstractBlockStore):
                     output.write(chunk)
                 output.close()
                 actual = OciDigest.from_raw(digest.digest())
-                if actual != expected:
+                if expected is not None and actual != expected:
                     raise BlockIntegrityError(f"bytes for {expected.short} hash to {actual.short}")
-                scratch.replace(self._path_for(expected))
+                target = self._path_for(actual)
+                if target.exists():
+                    with target.open("rb") as existing:
+                        if hashlib.file_digest(existing, "sha256").hexdigest() == actual.hex:
+                            return actual
+                scratch.replace(target)
                 return actual
             finally:
                 scratch.unlink(missing_ok=True)
+
+    def open_blob(self, digest: Digest) -> AbstractContextManager[BinaryIO]:
+        """Open a digest-verified reader. The caller owns the context."""
+        return self.open_verified(digest)
 
     @contextmanager
     def open_verified(self, digest: Digest) -> Iterator[BinaryIO]:
