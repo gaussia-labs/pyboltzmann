@@ -1,6 +1,28 @@
 # CHANGELOG
 
 
+## v0.11.0 (2026-12-16)
+
+### Chores
+
+- Integrate develop and branch conformance vectors
+  ([`97bf0bc`](https://github.com/gaussia-labs/pyboltzmann/commit/97bf0bc579aa7b3f1fc74e8a30678c65c40c170f))
+
+- **sandbox**: Sync lockfile with the local SDK version
+  ([`cc18a7d`](https://github.com/gaussia-labs/pyboltzmann/commit/cc18a7db70279a68f47f5bc53bad56e7404adbd8))
+
+### Testing
+
+- **conformance**: Reproduce the branch-tag vectors of corpus 1.2
+  ([`a001ebc`](https://github.com/gaussia-labs/pyboltzmann/commit/a001ebc69532be822ebc1e8d05896e2fa4c75c91))
+
+Vendors branch_tags.json and pins the corpus at 1.2, the revision that publishes it. The release job
+  compares both against the corpus repository, so this lands together with the corpus PR.
+
+- **oci**: Measure peak memory against a local registry
+  ([`8674c25`](https://github.com/gaussia-labs/pyboltzmann/commit/8674c25d7b8382d340d86e377e864280637573d5))
+
+
 ## v0.10.1 (2026-10-06)
 
 
@@ -17,6 +39,11 @@ The post-publish check made asyncio a module-scope import of boltzmann.brain, so
 
 
 ## v0.10.0 (2026-10-06)
+
+### Features
+
+- **distribution**: Stream verified OCI layers and support chunked uploads
+  ([`3972def`](https://github.com/gaussia-labs/pyboltzmann/commit/3972def5c4dda77f9910452c39ddef9de1530096))
 
 
 ## v0.10.0-b.1 (2026-10-06)

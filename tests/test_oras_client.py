@@ -718,3 +718,55 @@ class TestTagListing:
         from boltzmann.distribution.registry import RegistryTags
 
         assert isinstance(OrasRegistryClient(registry=FakeRegistry()), RegistryTags)
+
+
+@pytest.mark.parametrize("failure", ["digest", "network", None])
+async def test_streaming_pull_atomic(tmp_path, client, fake, failure):
+    from boltzmann.store.oci_layout import OciLayoutStore
+
+    store = OciLayoutStore(tmp_path)
+    expected = OciDigest.of(b"abcdef")
+    closed = []
+
+    class Stream:
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, chunk_size):
+            assert 0 < chunk_size <= 1024 * 1024
+            yield b"abc"
+            assert not store.has(expected)
+            if failure == "network":
+                raise OSError("interrupted")
+            yield b"bad" if failure else b"def"
+
+        def close(self):
+            closed.append(True)
+
+    def download(reference, digest, *, stream):
+        assert stream
+        return Stream()
+
+    fake.get_blob = download
+    if failure:
+        with pytest.raises(DistributionError):
+            await client.pull_blob(REFERENCE, expected, store)
+        assert not list(store.blobs_dir.iterdir())
+    else:
+        await client.pull_blob(REFERENCE, expected, store)
+        with store.open_verified(expected) as source:
+            assert source.read() == b"abcdef"
+    assert closed
+
+
+async def test_optional_chunked_upload(brain, fake):
+    calls = []
+    original = fake.upload_blob
+
+    def upload(*args, **kwargs):
+        calls.append(kwargs)
+        return original(*args, **kwargs)
+
+    fake.upload_blob = upload
+    await brain.push(OrasRegistryClient(registry=fake, upload_chunk_size=1), REFERENCE, "v1")
+    assert {"do_chunked": True, "chunk_size": 1} in calls

@@ -26,6 +26,8 @@ import gzip
 import io
 import tarfile
 from collections.abc import Iterable
+from functools import partial
+from typing import BinaryIO, cast
 
 from boltzmann.exceptions import BoltzmannError, DistributionError
 from boltzmann.identity.digest import BlockId, Digest, OciDigest
@@ -33,6 +35,7 @@ from boltzmann.module.composition import Composition
 from boltzmann.module.module import Module
 from boltzmann.module.snapshot import Snapshot
 from boltzmann.store.base import BlockStore
+from boltzmann.store.oci_layout import OciLayoutStore
 
 COMPOSITION_ENTRY = "composition.json"
 
@@ -298,8 +301,23 @@ def _inflate(data: bytes, limit: int) -> bytes:
     return inflated.getvalue()
 
 
+class _BoundedTar:
+    """Limit decompression including tar padding and trailing gzip members."""
+
+    def __init__(self, stream: gzip.GzipFile, limit: int):
+        self.stream = stream
+        self.remaining = limit
+
+    def read(self, size: int) -> bytes:
+        data = self.stream.read(min(size, self.remaining + 1))
+        self.remaining -= len(data)
+        if self.remaining < 0:
+            raise DistributionError("layer expands to more than the configured limit")
+        return data
+
+
 def unpack_layer(
-    data: bytes,
+    data: bytes | BinaryIO,
     store: BlockStore,
     max_size: int | None = None,
     *,
@@ -332,37 +350,50 @@ def unpack_layer(
         DistributionError: If the layer is malformed, expands past the bound, lacks its
             composition document, or names a block it did not carry.
     """
-    allowed = max(len(data) * MAX_EXPANSION_RATIO, MIN_INFLATE_ALLOWANCE) if max_size is None else max_size
+    source = io.BytesIO(data) if isinstance(data, bytes) else data
+    size = source.seek(0, 2)
+    source.seek(0)
+    allowed = max(size * MAX_EXPANSION_RATIO, MIN_INFLATE_ALLOWANCE) if max_size is None else max_size
     limit = min(allowed, DEFAULT_MAX_INFLATED)
-
-    entries: dict[str, bytes] = {}
+    document = None
+    invalid_entry = None
     try:
-        with tarfile.open(fileobj=io.BytesIO(_inflate(data, limit)), mode="r") as archive:
-            for member in archive.getmembers():
-                if not member.isfile():
-                    continue
-                extracted = archive.extractfile(member)
-                if extracted is not None:
-                    entries[member.name] = extracted.read()
-    except (OSError, tarfile.TarError) as error:
-        raise DistributionError(f"layer is not a readable tar: {error}") from error
-
-    document = entries.pop(COMPOSITION_ENTRY, None)
+        with gzip.GzipFile(fileobj=source, mode="rb") as compressed:
+            bounded = _BoundedTar(compressed, limit)
+            with tarfile.open(fileobj=cast(BinaryIO, bounded), mode="r|") as archive:
+                for member in archive:
+                    if not member.isfile():
+                        continue
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        continue
+                    if member.name == COMPOSITION_ENTRY:
+                        document = extracted.read()
+                        continue
+                    if not member.name.startswith(BLOB_PREFIX):
+                        raise DistributionError(f"layer carries an unexpected entry {member.name!r}")
+                    name = member.name.removeprefix(BLOB_PREFIX)
+                    if isinstance(store, OciLayoutStore):
+                        try:
+                            store.put_stream(
+                                iter(partial(extracted.read, INFLATE_CHUNK), b""),
+                                OciDigest.parse("sha256:" + name),
+                            )
+                        except BoltzmannError as error:
+                            invalid_entry = f"layer entry {member.name!r} is corrupt: {error}"
+                    else:
+                        stored = store.put_bytes(extracted.read())
+                        if stored.hex != name:
+                            invalid_entry = f"layer entry {member.name!r} holds bytes that hash to {stored.short}: the layer is corrupt"
+            while bounded.read(INFLATE_CHUNK):
+                pass
+    except (OSError, EOFError, tarfile.TarError) as error:
+        raise DistributionError(f"layer is not a readable gzip stream or not a readable tar: {error}") from error
     if document is None:
         raise DistributionError(f"layer carries no {COMPOSITION_ENTRY}, so its version cannot be reopened")
-
-    # The composition document is itself content-addressed, and the snapshot's ModuleRef names it by
-    # digest. Storing it is what makes the pulled version reopenable rather than merely unpacked.
+    if invalid_entry:
+        raise DistributionError(invalid_entry)
     store.put_bytes(document)
-
-    for name, payload in entries.items():
-        if not name.startswith(BLOB_PREFIX):
-            raise DistributionError(f"layer carries an unexpected entry {name!r}")
-        stored = store.put_bytes(payload)
-        if stored.hex != name.removeprefix(BLOB_PREFIX):
-            raise DistributionError(
-                f"layer entry {name!r} holds bytes that hash to {stored.short}: the layer is corrupt"
-            )
 
     composition = Composition.from_document(document)
     destroyed = set(tombstones)
