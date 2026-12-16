@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v0.12.0 (2026-12-16)
+
+### Features
+
+- **ingest**: Register files and streams with bounded memory
+  ([`a4ce79a`](https://github.com/gaussia-labs/pyboltzmann/commit/a4ce79afc0dd5cf1e396dc905a10fa9c9f1b4254))
+
+
 ## v0.11.0 (2026-12-16)
 
 ### Chores

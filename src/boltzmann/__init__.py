@@ -156,7 +156,7 @@ from boltzmann.retention import (
 )
 from boltzmann.store import BlockStore, MemoryBlockStore, OciLayoutStore
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 
 __all__ = [
     "Actor",
