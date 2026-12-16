@@ -76,7 +76,9 @@ class OrasRegistryClient:
         insecure (bool): Whether to allow plain HTTP, for local registries.
     """
 
-    def __init__(self, insecure: bool = False, registry: Any | None = None) -> None:
+    def __init__(
+        self, insecure: bool = False, registry: Any | None = None, *, upload_chunk_size: int | None = None
+    ) -> None:
         """
         Build a client.
 
@@ -84,7 +86,11 @@ class OrasRegistryClient:
             insecure (bool): Whether to allow plain HTTP.
             registry (Any | None): An already-configured ORAS ``Registry``, for callers that handled
                 authentication themselves. Defaults to a fresh one.
+            upload_chunk_size: Enable chunked uploads above this many bytes on compatible registries.
         """
+        if upload_chunk_size is not None and upload_chunk_size <= 0:
+            raise ValueError("upload_chunk_size must be positive")
+        self.upload_chunk_size = upload_chunk_size
         self.insecure = insecure
         self._registry = registry
 
@@ -269,12 +275,19 @@ class OrasRegistryClient:
             DistributionError: If the download fails.
         """
         try:
-            response = self.registry.get_blob(reference, str(digest))
-            response.raise_for_status()
+            response = self.registry.get_blob(reference, str(digest), stream=True)
+            try:
+                response.raise_for_status()
+                if isinstance(store, OciLayoutStore) and hasattr(response, "iter_content"):
+                    stored = store.put_stream(response.iter_content(chunk_size=1024 * 1024), digest)
+                else:
+                    stored = store.put_bytes(response.content)
+            finally:
+                if hasattr(response, "close"):
+                    response.close()
         except Exception as error:
             raise DistributionError(f"cannot fetch {digest.short} from {reference}: {error}") from error
 
-        stored = store.put_bytes(response.content)
         if stored != digest:
             raise DistributionError(f"{reference} served bytes for {digest.short} that hash to {stored.short}")
 
@@ -314,7 +327,10 @@ class OrasRegistryClient:
                 # After the existence check, because that is a read and would leave a read-scoped token
                 # cached for the write to fail with.
                 self._authorize_write(reference)
-                response = self.registry.upload_blob(str(path), container, layer)
+                options = {}
+                if self.upload_chunk_size and descriptor.size > self.upload_chunk_size:
+                    options = {"do_chunked": True, "chunk_size": self.upload_chunk_size}
+                response = self.registry.upload_blob(str(path), container, layer, **options)
             if response.status_code not in OK_STATUSES:
                 raise DistributionError(
                     f"uploading {descriptor.digest.short} to {reference} failed with {response.status_code}"

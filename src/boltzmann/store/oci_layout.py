@@ -25,12 +25,15 @@ are views that can be rebuilt, not content that a root commits to.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import tempfile
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
-from boltzmann.exceptions import BlockNotFoundError, BlockTombstonedError, ModuleError
+from boltzmann.exceptions import BlockIntegrityError, BlockNotFoundError, BlockTombstonedError, ModuleError
 from boltzmann.identity.digest import Digest, OciDigest
 from boltzmann.identity.hashing import ALGORITHM
 from boltzmann.store.base import AbstractBlockStore
@@ -182,6 +185,40 @@ class OciLayoutStore(AbstractBlockStore):
         scratch.write_bytes(data)
         scratch.replace(target)
         return digest
+
+    def put_stream(self, chunks: Iterator[bytes], expected: OciDigest) -> OciDigest:
+        """Publish a verified object atomically, discarding partial downloads."""
+        digest = hashlib.sha256()
+        with tempfile.NamedTemporaryFile(dir=self.blobs_dir, prefix=".tmp-", delete=False) as output:
+            scratch = Path(output.name)
+            try:
+                for chunk in chunks:
+                    digest.update(chunk)
+                    output.write(chunk)
+                output.close()
+                actual = OciDigest.from_raw(digest.digest())
+                if actual != expected:
+                    raise BlockIntegrityError(f"bytes for {expected.short} hash to {actual.short}")
+                scratch.replace(self._path_for(expected))
+                return actual
+            finally:
+                scratch.unlink(missing_ok=True)
+
+    @contextmanager
+    def open_verified(self, digest: Digest) -> Iterator[BinaryIO]:
+        """Verify the same file descriptor that the caller will read."""
+        reason = self._tombstones().get(digest.hex)
+        if reason is not None:
+            raise BlockTombstonedError(f"{digest.KIND} {digest.short} was redacted: {reason}")
+        try:
+            source = self._path_for(digest).open("rb")
+        except FileNotFoundError:
+            raise BlockNotFoundError(f"{digest.short} is not in {self.root}") from None
+        with source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != digest.hex:
+                raise BlockIntegrityError(f"corrupt stored blob {digest.short}")
+            source.seek(0)
+            yield source
 
     def _load(self, digest: Digest) -> bytes:
         reason = self._tombstones().get(digest.hex)

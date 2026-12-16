@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -5309,11 +5309,13 @@ class Brain:
             # actionable by a caller.
             # Bounded by ``unpack_layer``'s own expansion ratio: the descriptor's size is the compressed
             # blob's, so it says nothing about what decompressing costs.
-            composition = unpack_layer(
-                self.store.get_bytes(layer.digest),
-                self.store,
-                tombstones=expected.tombstones or (),
+            source = (
+                self.store.open_verified(layer.digest)
+                if isinstance(self.store, OciLayoutStore)
+                else nullcontext(self.store.get_bytes(layer.digest))
             )
+            with source as payload:
+                composition = unpack_layer(payload, self.store, tombstones=expected.tombstones or ())
             if composition.root != expected.root:
                 raise DistributionError(
                     f"the {memory_type.value} layer unpacks to root {composition.root.short} but the "
