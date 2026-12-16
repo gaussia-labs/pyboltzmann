@@ -35,7 +35,7 @@ from boltzmann.module.composition import Composition
 from boltzmann.module.module import Module
 from boltzmann.module.snapshot import Snapshot
 from boltzmann.store.base import BlockStore
-from boltzmann.store.oci_layout import OciLayoutStore
+from boltzmann.store.oci_layout import LayerSink, OciLayoutStore
 
 COMPOSITION_ENTRY = "composition.json"
 
@@ -141,7 +141,7 @@ def _add_blob(archive: tarfile.TarFile, name: str, store: BlockStore, digest: Di
         _add(archive, name, store.get_bytes(digest))
 
 
-def pack_module_to(module: Module, destination: BinaryIO) -> None:
+def pack_module_to(module: Module, destination: LayerSink) -> None:
     """Write a deterministic layer without materializing either archive in RAM."""
     with (
         gzip.GzipFile(filename="", fileobj=destination, mode="wb", compresslevel=GZIP_LEVEL, mtime=0) as stream,
@@ -159,7 +159,7 @@ def pack_module_to(module: Module, destination: BinaryIO) -> None:
 
 
 def pack_stored_history(
-    store: BlockStore, snapshots: Iterable[OciDigest], compositions: Iterable[OciDigest], destination: BinaryIO
+    store: BlockStore, snapshots: Iterable[OciDigest], compositions: Iterable[OciDigest], destination: LayerSink
 ) -> None:
     """Stream historical documents by digest, preserving the original archive order."""
     with (

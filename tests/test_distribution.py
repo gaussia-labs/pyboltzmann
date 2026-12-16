@@ -1577,11 +1577,9 @@ def test_streamed_archive_matches_legacy_bytes(tmp_path: Path, request_: Registr
 
 
 def test_interrupted_pack_leaves_no_layer(tmp_path: Path) -> None:
-    from typing import BinaryIO
+    from boltzmann.store.oci_layout import LayerSink, OciLayoutStore
 
-    from boltzmann.store.oci_layout import OciLayoutStore
-
-    def fail(output: BinaryIO) -> None:
+    def fail(output: LayerSink) -> None:
         output.write(b"partial")
         raise OSError("disk full")
 
@@ -1589,3 +1587,43 @@ def test_interrupted_pack_leaves_no_layer(tmp_path: Path) -> None:
     with pytest.raises(OSError, match="disk full"):
         store.put_generated(fail)
     assert not list(store.blobs_dir.iterdir())
+
+
+def test_stored_history_matches_legacy_archive(tmp_path: Path) -> None:
+    from boltzmann.distribution.layers import pack_stored_history
+    from boltzmann.identity.digest import OciDigest
+    from boltzmann.store.oci_layout import OciLayoutStore
+
+    store = OciLayoutStore(tmp_path)
+    snapshots = [b"second", b"first", b"first"]
+    compositions = [b"module" * 10000, b"another module", b"another module"]
+    expected = pack_history(snapshots, compositions)
+    snapshot_refs = [store.put_bytes(item) for item in snapshots]
+    composition_refs = [store.put_bytes(item) for item in compositions]
+    digest, size = store.put_generated(
+        lambda output: pack_stored_history(store, reversed(snapshot_refs), composition_refs, output)
+    )
+    assert size == len(expected)
+    assert digest == OciDigest.of(expected)
+    assert store.get_bytes(digest) == expected
+
+
+def test_generated_layer_does_not_reread_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from boltzmann.identity.digest import OciDigest
+    from boltzmann.store.oci_layout import LayerSink, OciLayoutStore
+
+    store = OciLayoutStore(tmp_path)
+
+    def generate(output: LayerSink) -> None:
+        output.write(b"first")
+        output.flush()
+        output.write(b"second")
+
+    def refuse_read(*args: object, **kwargs: object) -> None:
+        pytest.fail("generated layer was reopened for hashing")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", refuse_read)
+        digest, size = store.put_generated(generate)
+    assert (digest, size) == (OciDigest.of(b"firstsecond"), 11)
+    assert store.get_bytes(digest) == b"firstsecond"
