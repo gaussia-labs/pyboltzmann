@@ -1,6 +1,17 @@
 # CHANGELOG
 
 
+## v0.12.1 (2026-12-16)
+
+### Performance Improvements
+
+- **distribution**: Hash compressed layers as they are written
+  ([`7c49c2c`](https://github.com/gaussia-labs/pyboltzmann/commit/7c49c2cc0b575220ef4e0a0606c0e92ed557d5de))
+
+- **distribution**: Stream deterministic module and history layers
+  ([`231635e`](https://github.com/gaussia-labs/pyboltzmann/commit/231635e7a416a108c1fdde343b4023d278e9cf46))
+
+
 ## v0.12.0 (2026-12-16)
 
 ### Features
