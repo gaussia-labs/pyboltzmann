@@ -26,11 +26,12 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -99,7 +100,14 @@ from boltzmann.catalog import (
 )
 from boltzmann.catalog_core import CATALOG_DUPLICATE
 from boltzmann.constants import PROTOCOL_VERSION
-from boltzmann.distribution.layers import pack_history, pack_module, unpack_history, unpack_layer
+from boltzmann.distribution.layers import (
+    pack_history,
+    pack_module,
+    pack_module_to,
+    pack_stored_history,
+    unpack_history,
+    unpack_layer,
+)
 from boltzmann.distribution.manifest import (
     BrainManifest,
     Descriptor,
@@ -2227,10 +2235,60 @@ class Brain:
         blob = self.store.put_bytes(data)
         view, normalization = self._normalize(data, request)
 
+        return self._register_blob(blob, len(data), request, view, normalization)
+
+    def register_file(
+        self, path: Path, request: RegistrationRequest, *, max_bytes: int | None = None
+    ) -> RegistrationResult:
+        """Register a regular file. Check the limit before and during reading."""
+        if not path.is_file():
+            raise ValueError("expected a regular file")
+        if max_bytes is not None and path.stat().st_size > max_bytes:
+            raise ValueError("source exceeds max_bytes")
+        with path.open("rb") as source:
+            return self.register_stream(source, request, max_bytes=max_bytes)
+
+    def register_stream(
+        self, source: BinaryIO, request: RegistrationRequest, *, max_bytes: int | None = None
+    ) -> RegistrationResult:
+        """Register a bounded stream without closing the caller's file object.
+
+        Legacy normalizers and stores with no streaming API are limited to 16 MiB.
+        """
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("negative max_bytes")
+        buffered = request.normalize_with is not None or not isinstance(self.store, OciLayoutStore)
+        size = 0
+
+        def chunks() -> Iterator[bytes]:
+            nonlocal size
+            while chunk := source.read(1024 * 1024):
+                size += len(chunk)
+                if max_bytes is not None and size > max_bytes:
+                    raise ValueError("source exceeds max_bytes")
+                if buffered and size > 16 * 1024 * 1024:
+                    raise ProtocolError(
+                        "this normalizer or store requires full bytes and exceeds the 16 MiB buffer limit"
+                    )
+                yield chunk
+
+        if request.normalize_with is not None or not isinstance(self.store, OciLayoutStore):
+            return self.register(b"".join(chunks()), request)
+        digest = self.store.put_stream(chunks())
+        return self._register_blob(digest, size, request, None, None)
+
+    def _register_blob(
+        self,
+        blob: OciDigest,
+        size: int,
+        request: RegistrationRequest,
+        view: NormalizedView | None,
+        normalization: NormalizationRecord | None,
+    ) -> RegistrationResult:
         block = CanonicalBlock(
             blob=blob,
             media_type=request.media_type,
-            size=len(data),
+            size=size,
             normalized_view=view,
         )
 
@@ -4337,10 +4395,13 @@ class Brain:
         schema_versions = {}
         for memory_type in published:
             module = self.module(memory_type)
-            payload = pack_module(module)
-            digest = self.store.put_bytes(payload)
+            if isinstance(self.store, OciLayoutStore):
+                digest, size = self.store.put_generated(partial(pack_module_to, module))
+            else:
+                payload = pack_module(module)
+                digest, size = self.store.put_bytes(payload), len(payload)
             reference = self._snapshot.modules[memory_type]
-            layers.append(Descriptor.for_module(reference, digest, len(payload)))
+            layers.append(Descriptor.for_module(reference, digest, size))
             # Declared on the manifest so a consumer can decide whether it has the schemas for this
             # brain before fetching a layer. Read from the blocks rather than from the registry: what
             # matters is what this artifact actually contains, not what this SDK happens to implement.
@@ -4747,22 +4808,27 @@ class Brain:
         few hundred bytes per version, against module layers that carry the knowledge itself.
         """
         documents = []
-        compositions: dict[str, bytes] = {}
+        compositions: dict[str, OciDigest] = {}
         for digest in sorted(self.reachable_history(), key=lambda value: value.hex):
             if not self.store.is_resolvable(digest):
                 continue
             raw = self.store.get_bytes(digest)
-            documents.append(raw)
+            documents.append(digest)
             # The compositions each historical snapshot references travel too: without them a
             # consumer can verify an old version but never reopen or *difference* it, and the
             # required-scope computation is a difference (paper Section 8.5). Only what is still
             # resolvable goes -- a pruned composition is gone here as well as there.
             for reference in Snapshot.from_document(raw).modules.values():
                 if reference.composition.hex not in compositions and self.store.is_resolvable(reference.composition):
-                    compositions[reference.composition.hex] = self.store.get_bytes(reference.composition)
+                    compositions[reference.composition.hex] = reference.composition
         if not documents:
             return None
-        payload = pack_history(documents, compositions.values())
+        if isinstance(self.store, OciLayoutStore):
+            digest, size = self.store.put_generated(
+                lambda output: pack_stored_history(self.store, documents, compositions.values(), output)
+            )
+            return Descriptor.for_history(digest, size, len(documents))
+        payload = pack_history(map(self.store.get_bytes, documents), map(self.store.get_bytes, compositions.values()))
         return Descriptor.for_history(self.store.put_bytes(payload), len(payload), len(documents))
 
     def _pack_index(self, memory_type: MemoryType, reference: ModuleRef) -> Descriptor | None:
@@ -4789,7 +4855,11 @@ class Brain:
                 f"the {memory_type.value} snapshot binds travelling index {reference.index_digest.short}, "
                 "but its payload is not resolvable in this store"
             )
-        payload = self.store.get_bytes(reference.index_digest)
+        if isinstance(self.store, OciLayoutStore):
+            with self.store.open_verified(reference.index_digest) as reader:
+                index_size = reader.seek(0, 2)
+        else:
+            index_size = len(self.store.get_bytes(reference.index_digest))
         assert reference.embedding_model is not None
         annotations = {
             ANNOTATION_MEMORY_TYPE: memory_type.value,
@@ -4800,7 +4870,7 @@ class Brain:
         return Descriptor(
             media_type=VECTOR_INDEX_MEDIA_TYPE,
             digest=reference.index_digest,
-            size=len(payload),
+            size=index_size,
             annotations=annotations,
         )
 

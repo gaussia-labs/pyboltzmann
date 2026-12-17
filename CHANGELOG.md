@@ -1,6 +1,25 @@
 # CHANGELOG
 
 
+## v0.12.1 (2026-12-16)
+
+### Performance Improvements
+
+- **distribution**: Hash compressed layers as they are written
+  ([`7c49c2c`](https://github.com/gaussia-labs/pyboltzmann/commit/7c49c2cc0b575220ef4e0a0606c0e92ed557d5de))
+
+- **distribution**: Stream deterministic module and history layers
+  ([`231635e`](https://github.com/gaussia-labs/pyboltzmann/commit/231635e7a416a108c1fdde343b4023d278e9cf46))
+
+
+## v0.12.0 (2026-12-16)
+
+### Features
+
+- **ingest**: Register files and streams with bounded memory
+  ([`a4ce79a`](https://github.com/gaussia-labs/pyboltzmann/commit/a4ce79afc0dd5cf1e396dc905a10fa9c9f1b4254))
+
+
 ## v0.11.0 (2026-12-16)
 
 ### Chores
