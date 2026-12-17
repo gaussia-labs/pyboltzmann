@@ -607,6 +607,7 @@ class TestPullRollback:
             await target.pull(registry, REFERENCE, "v1", allow_rollback=True)
 
         assert target.snapshot().digest == v1.config.digest
+        assert target.audit_history(limit=1)[0].digest == v1.config.digest
         assert any("ROLLBACK override" in message for message in caplog.messages)
 
     async def test_an_unreadable_local_ancestor_warns_when_rollback_cannot_be_decided(

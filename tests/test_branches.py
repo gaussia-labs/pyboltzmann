@@ -577,3 +577,56 @@ def test_audit_window(tmp_path, monkeypatch):
         brain.audit_history(offset=-1)
     with pytest.raises(brain_module.SnapshotError):
         brain.audit_history(expected_head=rows[1].digest)
+
+
+def test_audit_distinguishes_retention_and_missing_ancestors(tmp_path):
+    brain = seeded(tmp_path)
+    first = brain.snapshot().digest
+    brain.create_branch("side", checkout=True)
+    add(brain, "other")
+    other = brain.snapshot().digest
+    brain.checkout(DEFAULT_BRANCH)
+    add(brain, "main")
+    rows = {row.digest: row for row in brain.audit_history()}
+    assert rows[other].retained
+    assert not rows[other].reachable
+    brain.store.delete(first)
+    missing = {row.digest: row for row in brain.audit_history()}[first]
+    assert missing.document is None
+    assert missing.gaps == ("snapshot",)
+    assert missing.reachable
+    assert missing.integrity is None
+
+
+def test_audit_rechecks_policies(tmp_path, monkeypatch):
+    brain = seeded(tmp_path)
+    calls = []
+    original = Brain.authenticate
+
+    def check(self, digest, policy):
+        calls.append(policy.unsigned)
+        return original(self, digest, policy=policy)
+
+    monkeypatch.setattr(Brain, "authenticate", check)
+    for tolerance in brain_module.UnsignedPolicy:
+        brain.audit_history(limit=1, policy=brain_module.VerificationPolicy(unsigned=tolerance))
+    assert calls == list(brain_module.UnsignedPolicy)
+
+
+def test_audit_tied_timestamps(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 1, 1, tzinfo=UTC)
+
+    monkeypatch.setattr("boltzmann.identity.time.datetime", Clock)
+    brain = seeded(tmp_path)
+    for label in ("one", "two", "three"):
+        add(brain, label)
+    rows = brain.audit_history()
+    assert len({row.document.created_at for row in rows}) == 1
+    digests = [str(row.digest) for row in rows[1:]]
+    assert digests == sorted(set(digests), reverse=True)
+    assert brain.audit_history(offset=1, limit=1)[0].digest == rows[1].digest
