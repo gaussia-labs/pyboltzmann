@@ -550,3 +550,30 @@ class TestLostPublish:
         with caplog.at_level(logging.WARNING):
             await ana.push(lagging)
         assert "PUBLISH_UNCONFIRMED" in caplog.text
+
+
+def test_audit_window(tmp_path, monkeypatch):
+    brain = seeded(tmp_path)
+    for label in ("one", "two", "three"):
+        add(brain, label)
+    head = brain.snapshot().digest
+    rows = brain.audit_history(expected_head=head)
+    assert rows[0].head
+    assert rows[0].digest == head
+    assert all(row.integrity and row.authentication and row.reachable for row in rows)
+    calls = []
+    authenticate = Brain.authenticate
+
+    def counted(self, digest, **kwargs):
+        calls.append(digest)
+        return authenticate(self, digest, **kwargs)
+
+    monkeypatch.setattr(Brain, "authenticate", counted)
+    assert brain.audit_history(limit=0) == []
+    assert brain.audit_history(offset=len(rows)) == []
+    assert brain.audit_history(offset=2, limit=1)[0].digest == rows[2].digest
+    assert calls == [rows[2].digest]
+    with pytest.raises(ValueError, match="non-negative"):
+        brain.audit_history(offset=-1)
+    with pytest.raises(brain_module.SnapshotError):
+        brain.audit_history(expected_head=rows[1].digest)

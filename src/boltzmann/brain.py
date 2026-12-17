@@ -136,6 +136,7 @@ from boltzmann.distribution.registry import FetchResult, InstallPlan, RegistryCl
 from boltzmann.distribution.projection import Projection
 from boltzmann.branches import DEFAULT_BRANCH, DEFAULT_TAG, branch_for_tag, tag_for, validate_branch_name
 from boltzmann.exceptions import (
+    BoltzmannError,
     AuthenticityError,
     BlockError,
     BlockNotFoundError,
@@ -486,6 +487,27 @@ class JoinResult(BaseModel):
     outcome: Literal["up-to-date", "fast-forward", "reconciled"]
     snapshot: OciDigest
     reconciliation: ReconcileResult | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotAudit:
+    """A history entry. Missing documents and unavailable verdicts remain explicit."""
+
+    digest: OciDigest
+    document: Snapshot | None
+    head: bool
+    retained: bool
+    reachable: bool
+    first_parent_chain: bool
+    integrity: bool | None
+    authentication: AuthenticationReport | None
+    signatures: tuple[SignatureRecord, ...]
+    gaps: tuple[str, ...]
+
+    @property
+    def attribution(self) -> AttributionReport | None:
+        """Return the attribution under the selected policy if the audit produced one."""
+        return self.authentication.attribution if self.authentication else None
 
 
 class Brain:
@@ -5684,6 +5706,110 @@ class Brain:
         )
 
     # --- Introspection ---------------------------------------------------------
+
+    def audit_history(
+        self,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+        expected_head: OciDigest | None = None,
+        policy: VerificationPolicy | None = None,
+    ) -> list[SnapshotAudit]:
+        """Audit a page of the union of retained and reachable history.
+
+        The current head comes first, then descending timestamp and digest. Unreadable
+        documents follow in ascending digest order. Metadata traversal visits each
+        visible snapshot once before sorting. Only the selected rows incur module and
+        signature verification, which may itself inspect ancestors. Nothing is cached
+        between calls. Use a stable read-only installation for consistent paging.
+
+        Raises:
+            ValueError: A bound is negative.
+            SnapshotError: The opened head differs from the requested digest.
+        """
+        if limit < 0 or offset < 0:
+            raise ValueError("history bounds must be non-negative")
+        head = self.snapshot()
+        if expected_head is not None and expected_head != head.digest:
+            raise SnapshotError("history head changed")
+        if not limit or self._state is None:
+            return []
+        retained = set(self._state.retained)
+        documents: dict[OciDigest, Snapshot | None] = {head.digest: head}
+
+        def read(identity: OciDigest) -> Snapshot | None:
+            if identity not in documents:
+                documents[identity] = None
+                try:
+                    if self.store.is_resolvable(identity):
+                        data = self.store.get_bytes(identity)
+                        if OciDigest.of(data) == identity:
+                            documents[identity] = Snapshot.from_document(data)
+                except (BoltzmannError, ValueError, OSError, KeyError):
+                    pass
+            return documents[identity]
+
+        reachable: set[OciDigest] = set()
+        pending = [head.digest]
+        while pending:
+            identity = pending.pop()
+            if identity in reachable:
+                continue
+            reachable.add(identity)
+            if (item := read(identity)) is not None:
+                pending.extend(item.parents)
+        chain: set[OciDigest] = set()
+        current: OciDigest | None = head.digest
+        while current is not None and current not in chain:
+            chain.add(current)
+            item = read(current)
+            current = item.first_parent if item else None
+        for identity in retained:
+            read(identity)
+        ordered = sorted(
+            (
+                (identity == head.digest, str(doc.created_at), str(identity), identity)
+                for identity, doc in documents.items()
+                if doc is not None
+            ),
+            reverse=True,
+        )
+        ids = [entry[-1] for entry in ordered]
+        ids.extend(sorted((key for key, doc in documents.items() if doc is None), key=str))
+        result: list[SnapshotAudit] = []
+        for identity in ids[offset : offset + limit]:
+            document = documents[identity]
+            integrity = None
+            report = None
+            records: tuple[SignatureRecord, ...] = ()
+            gaps: list[str] = []
+            if document is None:
+                gaps.append("snapshot")
+            else:
+                try:
+                    integrity = Brain(self.store, actor=self.actor, snapshot=document, policy=self.policy).verify()
+                except (BoltzmannError, ValueError, OSError, KeyError):
+                    gaps.append("integrity")
+                try:
+                    records = tuple(self.signatures(identity))
+                    report = self.authenticate(identity, policy=policy)
+                except (BoltzmannError, ValueError, OSError, KeyError):
+                    gaps.append("authentication")
+            result.append(
+                SnapshotAudit(
+                    identity,
+                    document,
+                    identity == head.digest,
+                    identity in retained,
+                    identity in reachable,
+                    identity in chain,
+                    integrity,
+                    report,
+                    records,
+                    tuple(gaps),
+                )
+            )
+        return result
 
     def history(self) -> list[Snapshot]:
         """
