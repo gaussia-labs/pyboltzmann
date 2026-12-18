@@ -491,7 +491,12 @@ class JoinResult(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class SnapshotAudit:
-    """A history entry. Missing documents and unavailable verdicts remain explicit."""
+    """A history entry with independent integrity, availability and signature evidence.
+
+    Integrity covers resolvable blocks as in Brain.verify(). The gaps "blocks" and
+    "content" flag missing bytes beyond deliberate redactions. "signatures" means
+    indexed evidence is incomplete, so readable records are shown without a verdict.
+    """
 
     digest: OciDigest
     document: Snapshot | None
@@ -5730,12 +5735,13 @@ class Brain:
         if limit < 0 or offset < 0:
             raise ValueError("history bounds must be non-negative")
         head = self.snapshot()
-        if expected_head is not None and expected_head != head.digest:
+        head_digest = head.digest
+        if expected_head is not None and expected_head != head_digest:
             raise SnapshotError("history head changed")
         if not limit or self._state is None:
             return []
         retained = set(self._state.retained)
-        documents: dict[OciDigest, Snapshot | None] = {head.digest: head}
+        documents: dict[OciDigest, Snapshot | None] = {}
 
         def read(identity: OciDigest) -> Snapshot | None:
             if identity not in documents:
@@ -5750,7 +5756,7 @@ class Brain:
             return documents[identity]
 
         reachable: set[OciDigest] = set()
-        pending = [head.digest]
+        pending = [head_digest]
         while pending:
             identity = pending.pop()
             if identity in reachable:
@@ -5759,7 +5765,7 @@ class Brain:
             if (item := read(identity)) is not None:
                 pending.extend(item.parents)
         chain: set[OciDigest] = set()
-        current: OciDigest | None = head.digest
+        current: OciDigest | None = head_digest
         while current is not None and current not in chain:
             chain.add(current)
             item = read(current)
@@ -5768,44 +5774,74 @@ class Brain:
             read(identity)
         ordered = sorted(
             (
-                (identity == head.digest, str(doc.created_at), str(identity), identity)
-                for identity, doc in documents.items()
-                if doc is not None
+                (doc.created_at, str(key), key)
+                for key, doc in documents.items()
+                if key != head_digest and doc is not None
             ),
             reverse=True,
         )
-        ids = [entry[-1] for entry in ordered]
-        ids.extend(sorted((key for key, doc in documents.items() if doc is None), key=str))
+        ids = [head_digest, *(entry[-1] for entry in ordered)]
+        ids.extend(sorted((key for key, doc in documents.items() if key != head_digest and doc is None), key=str))
+        page = ids[offset : offset + limit]
+        if not page:
+            return []
+        try:
+            index = read_index(self.store)
+        except (BoltzmannError, ValueError, OSError, KeyError):
+            index = None
+        authenticator = Authenticator(self.store, policy=policy)
         result: list[SnapshotAudit] = []
-        for identity in ids[offset : offset + limit]:
+        for identity in page:
             document = documents[identity]
             integrity = None
             report = None
-            records: tuple[SignatureRecord, ...] = ()
             gaps: list[str] = []
+            records: list[SignatureRecord] = []
+            expected = index.entries.get(str(identity), []) if index is not None else []
+            for digest in expected:
+                try:
+                    record = SignatureRecord.from_document(self.store.get_bytes(digest))
+                except (BoltzmannError, ValueError, OSError, KeyError):
+                    continue
+                if record.snapshot == identity:
+                    records.append(record)
+            complete = index is not None and len(records) == len(expected)
+            if not complete:
+                gaps.append("signatures")
             if document is None:
                 gaps.append("snapshot")
             else:
                 try:
-                    integrity = Brain(self.store, actor=self.actor, snapshot=document, policy=self.policy).verify()
+                    view = Brain(self.store, actor=self.actor, snapshot=document, policy=self.policy)
+                    integrity = view.verify()
                 except (BoltzmannError, ValueError, OSError, KeyError):
                     gaps.append("integrity")
-                try:
-                    records = tuple(self.signatures(identity))
-                    report = self.authenticate(identity, policy=policy)
-                except (BoltzmannError, ValueError, OSError, KeyError):
-                    gaps.append("authentication")
+                else:
+                    try:
+                        availability = view.resolvability()
+                    except (BoltzmannError, ValueError, OSError, KeyError):
+                        gaps.append("availability")
+                    else:
+                        if availability.missing:
+                            gaps.append("blocks")
+                        if availability.content_missing:
+                            gaps.append("content")
+                if complete:
+                    try:
+                        report = authenticator.authenticate(document, records=records, current=head.trust_root)
+                    except (BoltzmannError, ValueError, OSError, KeyError):
+                        gaps.append("authentication")
             result.append(
                 SnapshotAudit(
                     identity,
                     document,
-                    identity == head.digest,
+                    identity == head_digest,
                     identity in retained,
                     identity in reachable,
                     identity in chain,
                     integrity,
                     report,
-                    records,
+                    tuple(records),
                     tuple(gaps),
                 )
             )

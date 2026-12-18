@@ -746,6 +746,38 @@ class TestSignedDistribution:
         )
         return Brain.init(path, actor=CURATOR, trust_root=root, signers=[party])
 
+    def test_audit_preserves_signatures_on_a_missing_ancestor(self, tmp_path: Path) -> None:
+        brain = self._governed(tmp_path, self._party(0x71))
+        first = brain.snapshot().digest
+        records = brain.signatures(first)
+        assert records
+        brain.register(b"second", RegistrationRequest(actor=CURATOR, media_type="text/plain"))
+        brain.store.delete(first)
+        entry = next(row for row in brain.audit_history() if row.digest == first)
+        assert entry.signatures == tuple(records)
+        assert entry.authentication is None
+        assert "snapshot" in entry.gaps
+
+    @pytest.mark.parametrize("corrupt", [False, True])
+    def test_audit_incomplete_signature_evidence(self, tmp_path: Path, corrupt: bool) -> None:
+        brain = self._governed(tmp_path, self._party(0x71))
+        (lost,) = brain.signatures()
+        kept = brain.countersign(brain.snapshot().canonical_bytes(), self._party(0x72))
+        brain.add_signature(kept)
+        if corrupt:
+            (tmp_path / "blobs" / "sha256" / lost.digest.hex).write_bytes(b"bad signature")
+        else:
+            brain.store.delete(lost.digest)
+        entry = brain.audit_history(limit=1)[0]
+        assert entry.signatures == (kept,)
+        assert "signatures" in entry.gaps
+        assert entry.authentication is None
+        brain.store.delete(kept.digest)
+        empty = brain.audit_history(limit=1)[0]
+        assert empty.signatures == ()
+        assert "signatures" in empty.gaps
+        assert empty.authentication is None
+
     def test_countersigning_leaves_the_brain_manifest_digest_untouched(self, tmp_path: Path) -> None:
         # The test the whole referrers design exists for: a brain must not change identity
         # because someone agreed with it.
