@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -10,12 +9,15 @@ from uuid import uuid4
 
 import pytest
 
+from boltzmann.distribution.manifest import Descriptor
 from boltzmann.distribution.uploads import UploadJournal, upload
 from boltzmann.exceptions import DistributionError
+from boltzmann.identity.digest import OciDigest
 
 REF = "registry.test/a/b"
 DATA = b"abcdefghij"
-DIGEST = "sha256:" + hashlib.sha256(DATA).hexdigest()
+BLOB = Descriptor(media_type="application/octet-stream", digest=OciDigest.of(DATA), size=len(DATA))
+DIGEST = str(BLOB.digest)
 
 
 class Registry:
@@ -25,8 +27,8 @@ class Registry:
         self.identifier = str(uuid4())
         self.data = b""
         self.calls: list[str] = []
-        self.interrupt = True
-        self.expired = False
+        self.interrupt_at: int | None = 8
+        self.status = 204
         self.digest = DIGEST
 
     def do_request(self, url: str, method: str, **kwargs: Any) -> Any:
@@ -34,31 +36,31 @@ class Registry:
         status = {"POST": 202, "GET": 204, "PATCH": 202, "PUT": 201}[method]
         if method == "GET":
             assert url.endswith(self.identifier)
-            if self.expired:
-                status = 404
+            status = self.status
         elif method == "POST":
             self.data = b""
             self.identifier = str(uuid4())
         elif method == "PATCH":
             assert kwargs["headers"]["Content-Range"].startswith(f"{len(self.data)}-")
-            self.data += kwargs["data"]
-            if self.interrupt and len(self.data) == 8:
-                self.interrupt = False
+            if self.interrupt_at != 0:
+                self.data += kwargs["data"]
+            if len(self.data) == self.interrupt_at:
+                self.interrupt_at = None
                 raise ConnectionError
         else:
             assert self.data == DATA
         return SimpleNamespace(
             status_code=status,
             headers={
-                "Range": f"0-{len(self.data) - 1}",
+                "Range": f"0-{max(0, len(self.data) - 1)}",
                 "Location": f"/v2/a/b/blobs/uploads/{self.identifier}?_state=secret",
                 "Docker-Content-Digest": self.digest,
             },
         )
 
 
-@pytest.mark.parametrize("expired", [False, True])
-def test_resume_uses_registry_offset_or_restarts_one_blob(tmp_path: Path, expired: bool) -> None:
+@pytest.mark.parametrize("status", [204, 404, 410])
+def test_resume_uses_registry_offset_or_restarts_one_blob(tmp_path: Path, status: int) -> None:
     path = tmp_path / "blob"
     path.write_bytes(DATA)
     journal = UploadJournal(tmp_path / "progress", "alice")
@@ -68,23 +70,62 @@ def test_resume_uses_registry_offset_or_restarts_one_blob(tmp_path: Path, expire
     assert target != journal.checkpoint(REF, "other")
     registry = Registry()
     with pytest.raises(ConnectionError):
-        upload(registry, REF, path, DIGEST, len(DATA), 4, target)
+        upload(registry, REF, path, BLOB, 4, journal)
     assert target.read_text() == f"{registry.identifier} 4"
-    registry.expired = expired
+    registry.status = status
     registry.calls.clear()
-    upload(registry, REF, path, DIGEST, len(DATA), 4, target)
-    assert registry.calls == ["GET", *(["POST", "PATCH", "PATCH"] if expired else []), "PATCH", "PUT"]
+    upload(registry, REF, path, BLOB, 4, journal)
+    assert registry.calls == ["GET", *(["POST", "PATCH", "PATCH"] if status != 204 else []), "PATCH", "PUT"]
     assert not target.exists()
+
+
+@pytest.mark.parametrize("accepted", [0, 4])
+def test_first_patch_loses_its_response(tmp_path: Path, accepted: int) -> None:
+    path = tmp_path / "blob"
+    path.write_bytes(DATA)
+    journal = UploadJournal(tmp_path / "progress", "alice")
+    target = journal.checkpoint(REF, DIGEST)
+    registry = Registry()
+    registry.interrupt_at = accepted
+    with pytest.raises(ConnectionError):
+        upload(registry, REF, path, BLOB, 4, journal)
+    assert target.read_text() == f"{registry.identifier} 0"
+    assert registry.data == DATA[:accepted]
+    registry.calls.clear()
+    upload(registry, REF, path, BLOB, 4, journal)
+    assert registry.calls == ["GET", *(["PATCH"] * (3 - accepted // 4)), "PUT"]
+    assert registry.data == DATA
+    assert not target.exists()
+
+
+def test_unsupported_status_preserves_the_session(tmp_path: Path) -> None:
+    path = tmp_path / "blob"
+    path.write_bytes(DATA)
+    journal = UploadJournal(tmp_path / "progress", "alice")
+    target = journal.checkpoint(REF, DIGEST)
+    registry = Registry()
+    with pytest.raises(ConnectionError):
+        upload(registry, REF, path, BLOB, 4, journal)
+    checkpoint = target.read_bytes()
+    registry.calls.clear()
+    registry.status = 405
+    with pytest.raises(DistributionError, match="405"):
+        upload(registry, REF, path, BLOB, 4, journal)
+    assert registry.calls == ["GET"]
+    assert target.read_bytes() == checkpoint
+    registry.status = 204
+    upload(registry, REF, path, BLOB, 4, journal)
+    assert registry.calls == ["GET", "GET", "PATCH", "PUT"]
 
 
 def test_wrong_final_digest_is_not_success(tmp_path: Path) -> None:
     path = tmp_path / "blob"
     path.write_bytes(DATA)
     registry = Registry()
-    registry.interrupt = False
+    registry.interrupt_at = None
     registry.digest = "wrong"
     with pytest.raises(DistributionError, match="digest"):
-        upload(registry, REF, path, DIGEST, len(DATA), 4, tmp_path / "progress")
+        upload(registry, REF, path, BLOB, 4, UploadJournal(tmp_path / "progress", "alice"))
 
 
 def test_login_cannot_change_the_journal_principal(tmp_path: Path) -> None:
@@ -95,8 +136,9 @@ def test_login_cannot_change_the_journal_principal(tmp_path: Path) -> None:
         client.login("bob", "test")
 
 
+@pytest.mark.parametrize("lost_patch", [1, 2])
 async def test_lost_acknowledgment_on_distribution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    lost_patch: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
     """Set PYBOLTZMANN_TEST_REGISTRY_PORT to a disposable loopback registry:3 port."""
     import os
@@ -129,7 +171,7 @@ async def test_lost_acknowledgment_on_distribution(
             if method == "PATCH":
                 assert response.status_code == 202
                 patches.append(kwargs["headers"]["Content-Range"])
-                if len(patches) == 2:
+                if len(patches) == lost_patch:
                     response.close()
                     raise ConnectionError("lost acknowledgment")
             return response
@@ -140,7 +182,7 @@ async def test_lost_acknowledgment_on_distribution(
     with pytest.raises(ConnectionError, match="lost acknowledgment"):
         await brain.push(client(), reference, "v1")
     (checkpoint,) = journal.directory.iterdir()
-    assert checkpoint.read_text().split()[1] == str(chunk)
+    assert checkpoint.read_text().split()[1] == str((lost_patch - 1) * chunk)
     host, name = reference.split("/", 1)
     with requests.get(f"http://{host}/v2/{name}/manifests/v1", timeout=5) as missing:
         assert missing.status_code == 404

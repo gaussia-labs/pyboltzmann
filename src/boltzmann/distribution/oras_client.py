@@ -301,6 +301,17 @@ class OrasRegistryClient:
         if stored != digest:
             raise DistributionError(f"{reference} served bytes for {digest.short} that hash to {stored.short}")
 
+    def _confirm_blob(self, response: Any, descriptor: Descriptor, layer: dict[str, Any], container: Any) -> None:
+        """Require a matching digest or a successful HEAD at the expected address."""
+        if response.status_code not in OK_STATUSES:
+            raise DistributionError(f"uploading {descriptor.digest.short} failed with {response.status_code}")
+        stored = response.headers.get("Docker-Content-Digest")
+        if stored is None:
+            if not self.registry.blob_exists(layer, container):
+                raise DistributionError(f"registry did not confirm the uploaded digest {descriptor.digest.short}")
+        elif stored != str(descriptor.digest):
+            raise DistributionError(f"registry returned a different digest for {descriptor.digest.short}")
+
     async def push(
         self,
         reference: str,
@@ -331,12 +342,9 @@ class OrasRegistryClient:
             layer = descriptor.model_dump(mode="json", by_alias=True, exclude_defaults=False, exclude_none=True)
             if not descriptor.annotations:
                 layer.pop("annotations", None)
-            checkpoint = (
-                self.upload_journal.checkpoint(reference, str(descriptor.digest)) if self.upload_journal else None
-            )
             if self.registry.blob_exists(layer, container):
-                if checkpoint is not None:
-                    checkpoint.unlink(missing_ok=True)
+                if self.upload_journal is not None:
+                    self.upload_journal.checkpoint(reference, str(descriptor.digest)).unlink(missing_ok=True)
                 continue
             with self._as_file(descriptor, store) as path:
                 # After the existence check, because that is a read and would leave a read-scoped token
@@ -344,23 +352,19 @@ class OrasRegistryClient:
                 self._authorize_write(reference)
                 options = {}
                 if self.upload_chunk_size and descriptor.size > self.upload_chunk_size:
-                    if checkpoint is not None:
+                    if self.upload_journal is not None:
                         upload(
                             self.registry,
                             reference,
                             Path(path),
-                            str(descriptor.digest),
-                            descriptor.size,
+                            descriptor,
                             self.upload_chunk_size,
-                            checkpoint,
+                            self.upload_journal,
                         )
                         continue
                     options = {"do_chunked": True, "chunk_size": self.upload_chunk_size}
                 response = self.registry.upload_blob(str(path), container, layer, **options)
-            if response.status_code not in OK_STATUSES:
-                raise DistributionError(
-                    f"uploading {descriptor.digest.short} to {reference} failed with {response.status_code}"
-                )
+            self._confirm_blob(response, descriptor, layer, container)
 
         return self._upload_manifest(container, reference, tag, manifest)
 
@@ -451,11 +455,7 @@ class OrasRegistryClient:
             self._authorize_write(reference)
             with _StagedFile(payload) as path:
                 response = self.registry.upload_blob(str(path), container, layer)
-            if response.status_code not in OK_STATUSES:
-                raise DistributionError(
-                    f"uploading signature blob {descriptor.digest.short} to {reference} failed with "
-                    f"{response.status_code}"
-                )
+            self._confirm_blob(response, descriptor, layer, container)
 
         payload = manifest.to_bytes()
         digest = OciDigest.of(payload)

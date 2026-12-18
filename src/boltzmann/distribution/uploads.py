@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import urlencode, urljoin, urlsplit
 from uuid import UUID
 
+from boltzmann.distribution.manifest import Descriptor
 from boltzmann.exceptions import DistributionError
 
 
@@ -63,8 +64,12 @@ def _save(checkpoint: Path, identifier: str, offset: int) -> None:
             tmp.unlink(missing_ok=True)
 
 
-def upload(registry: Any, reference: str, path: Path, digest: str, size: int, chunk_size: int, checkpoint: Path) -> Any:
+def upload(
+    registry: Any, reference: str, path: Path, descriptor: Descriptor, chunk_size: int, journal: UploadJournal
+) -> Any:
     """Finish a confirmed session or restart this blob once if the session has expired."""
+    digest, size = str(descriptor.digest), descriptor.size
+    checkpoint = journal.checkpoint(reference, digest)
     host, _, name = reference.partition("/")
     base = f"{registry.prefix}://{host}/v2/{name}/blobs/uploads/"
     if path.stat().st_size != size:
@@ -79,20 +84,27 @@ def upload(registry: Any, reference: str, path: Path, digest: str, size: int, ch
             except ValueError:
                 raise DistributionError("invalid upload checkpoint") from None
             status = registry.do_request(base + session_id, "GET", headers={})
-            if status.status_code in (404, 405, 410):
+            if status.status_code in (404, 410):
                 checkpoint.unlink(missing_ok=True)
                 continue
+            if status.status_code == 405:
+                raise DistributionError("registry does not support upload status queries (405)")
             if status.status_code != 204:
                 raise DistributionError(f"upload status failed with {status.status_code}")
             url, identifier = _location(base, status)
             offset = _offset(status)
-            if identifier != session_id or not 0 < confirmed <= offset <= size:
+            # Distribution also uses Range 0-0 for an empty session. Without an acknowledged
+            # byte, retry at zero with an explicit Content-Range so we never skip the first byte.
+            if confirmed == 0 and offset == 1:
+                offset = 0
+            if identifier != session_id or not 0 <= confirmed <= offset <= size:
                 raise DistributionError("inconsistent upload session progress")
         else:
             response = registry.do_request(base, "POST", headers={"Content-Length": "0"})
             if response.status_code != 202:
                 raise DistributionError(f"upload creation failed with {response.status_code}")
             url, identifier = _location(base, response)
+            _save(checkpoint, identifier, offset)
 
         with path.open("rb") as source:
             source.seek(offset)
