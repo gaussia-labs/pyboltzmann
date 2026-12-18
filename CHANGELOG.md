@@ -1,6 +1,25 @@
 # CHANGELOG
 
 
+## v0.13.0 (2026-12-18)
+
+### Bug Fixes
+
+- Verify stored audit heads and surface gaps in signature and block evidence
+  ([`65b9bb7`](https://github.com/gaussia-labs/pyboltzmann/commit/65b9bb75f2ad3b13a7c9b56527d18c0fbf24e0cd))
+
+### Features
+
+- Audit paginated retained and reachable snapshots
+  ([#78](https://github.com/gaussia-labs/pyboltzmann/pull/78),
+  [`1d961ee`](https://github.com/gaussia-labs/pyboltzmann/commit/1d961ee93512812a06805f947948e6d803f77d3c))
+
+### Testing
+
+- Cover rollback, merge ancestry, pruning, ties and policy isolation
+  ([`773522f`](https://github.com/gaussia-labs/pyboltzmann/commit/773522fb362e90bae3fb30ab4d94eb733f58d403))
+
+
 ## v0.12.1 (2026-12-16)
 
 ### Performance Improvements

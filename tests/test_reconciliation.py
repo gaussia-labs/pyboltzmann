@@ -341,6 +341,10 @@ class TestStrategies:
         assert fetched.digest in merged.parents
         assert merged.snapshot.is_reconciliation
         assert merged.snapshot.first_parent not in (fetched.digest,)
+        audit = {row.digest: row for row in upstream.audit_history()}
+        assert audit[fetched.digest].reachable
+        assert not audit[fetched.digest].first_parent_chain
+        assert audit[merged.snapshot.first_parent].first_parent_chain
 
     async def test_rebase_writes_one_snapshot_per_replayed_version(
         self, tmp_path: Path, registry: LocalLayoutRegistry

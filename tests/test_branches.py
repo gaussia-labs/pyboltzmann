@@ -550,3 +550,139 @@ class TestLostPublish:
         with caplog.at_level(logging.WARNING):
             await ana.push(lagging)
         assert "PUBLISH_UNCONFIRMED" in caplog.text
+
+
+def test_audit_window(tmp_path, monkeypatch):
+    brain = seeded(tmp_path)
+    for label in ("one", "two", "three"):
+        add(brain, label)
+    head = brain.snapshot().digest
+    rows = brain.audit_history(expected_head=head)
+    assert rows[0].head
+    assert rows[0].digest == head
+    assert all(row.integrity and row.authentication and row.reachable for row in rows)
+    calls = []
+    authenticate = brain_module.Authenticator.authenticate
+
+    def counted(self, document, **kwargs):
+        calls.append(document.digest)
+        return authenticate(self, document, **kwargs)
+
+    checked = []
+    resolvability = Brain.resolvability
+
+    def check_page(self):
+        checked.append(self.snapshot().digest)
+        return resolvability(self)
+
+    monkeypatch.setattr(Brain, "resolvability", check_page)
+    monkeypatch.setattr(brain_module.Authenticator, "authenticate", counted)
+    assert brain.audit_history(limit=0) == []
+    assert brain.audit_history(offset=len(rows)) == []
+    assert brain.audit_history(offset=2, limit=1)[0].digest == rows[2].digest
+    assert calls == [rows[2].digest]
+    assert checked == calls
+    with pytest.raises(ValueError, match="non-negative"):
+        brain.audit_history(offset=-1)
+    with pytest.raises(brain_module.SnapshotError):
+        brain.audit_history(expected_head=rows[1].digest)
+
+
+def test_audit_distinguishes_retention_and_missing_ancestors(tmp_path):
+    brain = seeded(tmp_path)
+    first = brain.snapshot().digest
+    brain.create_branch("side", checkout=True)
+    add(brain, "other")
+    other = brain.snapshot().digest
+    brain.checkout(DEFAULT_BRANCH)
+    add(brain, "main")
+    rows = {row.digest: row for row in brain.audit_history()}
+    assert rows[other].retained
+    assert not rows[other].reachable
+    brain.store.delete(first)
+    missing = {row.digest: row for row in brain.audit_history()}[first]
+    assert missing.document is None
+    assert missing.gaps == ("snapshot",)
+    assert missing.reachable
+    assert missing.integrity is None
+
+
+def test_audit_rechecks_policies(tmp_path, monkeypatch):
+    brain = seeded(tmp_path)
+    calls = []
+    original = brain_module.Authenticator.authenticate
+
+    def check(self, document, **kwargs):
+        calls.append(self.policy.unsigned)
+        return original(self, document, **kwargs)
+
+    monkeypatch.setattr(brain_module.Authenticator, "authenticate", check)
+    for tolerance in brain_module.UnsignedPolicy:
+        brain.audit_history(limit=1, policy=brain_module.VerificationPolicy(unsigned=tolerance))
+    assert calls == list(brain_module.UnsignedPolicy)
+
+
+def test_audit_tied_timestamps(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 1, 1, tzinfo=UTC)
+
+    monkeypatch.setattr("boltzmann.identity.time.datetime", Clock)
+    brain = seeded(tmp_path)
+    for label in ("one", "two", "three"):
+        add(brain, label)
+    rows = brain.audit_history()
+    assert len({row.document.created_at for row in rows}) == 1
+    digests = [str(row.digest) for row in rows[1:]]
+    assert digests == sorted(set(digests), reverse=True)
+    assert brain.audit_history(offset=1, limit=1)[0].digest == rows[1].digest
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_audit_checks_the_stored_head(tmp_path, corrupt):
+    brain = seeded(tmp_path)
+    add(brain, "second")
+    head = brain.snapshot().digest
+    if corrupt:
+        (tmp_path / "blobs" / "sha256" / head.hex).write_bytes(b"bad head")
+    else:
+        brain.store.delete(head)
+    row = brain.audit_history(limit=1, expected_head=head)[0]
+    assert row.head
+    assert row.digest == head
+    assert row.document is None
+    assert row.integrity is None
+    assert row.authentication is None
+    assert "snapshot" in row.gaps
+
+
+def test_audit_does_not_expose_the_live_snapshot(tmp_path):
+    brain = seeded(tmp_path)
+    head = brain.snapshot().digest
+    row = brain.audit_history(limit=1)[0]
+    row.document.modules.clear()
+    assert brain.snapshot().digest == head
+    assert brain.audit_history(limit=1)[0].document.digest == head
+
+
+def test_audit_distinguishes_missing_blocks_from_redactions(tmp_path):
+    brain = seeded(tmp_path)
+    block = brain.module(MemoryType.SEMANTIC).block_ids[0]
+    brain.store.tombstone(block, "redacted")
+    assert "blocks" not in brain.audit_history(limit=1)[0].gaps
+    brain.store.delete(block)
+    entry = brain.audit_history(limit=1)[0]
+    assert entry.integrity
+    assert "blocks" in entry.gaps
+
+
+def test_audit_reports_missing_content_separately(tmp_path):
+    brain = seeded(tmp_path)
+    source = brain.module(MemoryType.CANONICAL).block_ids[0]
+    brain.store.delete(brain.resolve(source).blob)
+    entry = brain.audit_history(limit=1)[0]
+    assert entry.integrity
+    assert entry.gaps == ("content",)
