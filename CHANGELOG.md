@@ -1,6 +1,31 @@
 # CHANGELOG
 
 
+## v0.14.0 (2026-12-18)
+
+### Bug Fixes
+
+- **distribution**: Verify blob uploads and recover unacknowledged initial chunks
+  ([`33e5890`](https://github.com/gaussia-labs/pyboltzmann/commit/33e5890251cf939b7d178c2df84c47cec6717f3a))
+
+Bind checkpoints to descriptors, persist the UUID before the first PATCH and preserve sessions on
+  unsupported status requests. Require digest evidence before publishing brain or signature
+  manifests.
+
+### Features
+
+- Resume interrupted OCI uploads at confirmed offsets
+  ([`52cefca`](https://github.com/gaussia-labs/pyboltzmann/commit/52cefca906a0c26c4da3b72d61f1eda73185869c))
+
+### Testing
+
+- **distribution**: Close registry sessions and probe responses
+  ([`6def75c`](https://github.com/gaussia-labs/pyboltzmann/commit/6def75c0f8345c8d80f6b348fa46762468104353))
+
+- **distribution**: Verify interrupted pushes against a real registry
+  ([`8adf10a`](https://github.com/gaussia-labs/pyboltzmann/commit/8adf10a483652fab854ce829a0e0e8f9c08e04b1))
+
+
 ## v0.13.0 (2026-12-18)
 
 ### Bug Fixes

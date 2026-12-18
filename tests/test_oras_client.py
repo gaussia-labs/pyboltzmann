@@ -34,6 +34,7 @@ from boltzmann.distribution.media_types import (
 )
 from boltzmann.distribution.oras_client import OrasRegistryClient
 from boltzmann.distribution.registry import RegistryClient
+from boltzmann.distribution.uploads import UploadJournal
 from boltzmann.exceptions import DistributionError, ReferenceNotFoundError
 from boltzmann.identity.digest import OciDigest
 from boltzmann.ingest.proposer import Candidate, CandidateSet
@@ -346,6 +347,49 @@ class TestWireShape:
 
 
 class TestUploads:
+    @pytest.mark.parametrize("wrong_digest", [True, False])
+    async def test_unconfirmed_small_config_prevents_mixed_size_publish(
+        self, tmp_path: Path, brain: Brain, fake: FakeRegistry, monkeypatch: pytest.MonkeyPatch, wrong_digest: bool
+    ) -> None:
+        import os
+
+        brain.register(os.urandom(16384), RegistrationRequest(media_type="application/octet-stream", actor=CURATOR))
+        manifest = brain.pack(tag="v1")
+        threshold = manifest.config.size
+        assert any(layer.size > threshold for layer in manifest.layers)
+        journal = UploadJournal(tmp_path / "progress", "alice")
+        client = OrasRegistryClient(registry=fake, upload_chunk_size=threshold, upload_journal=journal)
+
+        def upload(blob: str, container: FakeContainer, layer: dict[str, Any]) -> FakeResponse:
+            assert layer["digest"] == str(manifest.config.digest)
+            response = FakeResponse()
+            if wrong_digest:
+                fake.blobs[layer["digest"]] = Path(blob).read_bytes()
+                response.headers["Docker-Content-Digest"] = "sha256:" + "00" * 32
+            return response
+
+        monkeypatch.setattr(fake, "upload_blob", upload)
+        with pytest.raises(DistributionError, match="digest"):
+            await client.push(REFERENCE, "v1", manifest, brain.store)
+        assert not fake.manifests
+        assert len(fake.existence_checks) == (1 if wrong_digest else 2)
+
+    async def test_existing_blob_clears_only_its_own_checkpoint(
+        self, tmp_path: Path, brain: Brain, fake: FakeRegistry
+    ) -> None:
+        manifest = brain.pack(tag="v1")
+        await OrasRegistryClient(registry=fake).push(REFERENCE, "v1", manifest, brain.store)
+        journal = UploadJournal(tmp_path, "alice")
+        digest = str(manifest.layers[0].digest)
+        own = journal.checkpoint(REFERENCE, digest)
+        other = UploadJournal(tmp_path, "bob").checkpoint(REFERENCE, digest)
+        own.touch()
+        other.touch()
+        client = OrasRegistryClient(registry=fake, upload_chunk_size=1, upload_journal=journal)
+        await client.push(REFERENCE, "v2", manifest, brain.store)
+        assert not own.exists()
+        assert other.exists()
+
     async def test_uploads_config_and_every_layer(
         self, brain: Brain, client: OrasRegistryClient, fake: FakeRegistry
     ) -> None:
@@ -666,6 +710,32 @@ class TestReferrers:
         assert any(entry.get("artifactType") == SIGNATURE_MEDIA_TYPE for entry in written["manifests"]), (
             "the new signature entry must be appended beside it"
         )
+
+    async def test_wrong_signature_record_digest_prevents_referrer_publish(
+        self, client: OrasRegistryClient, fake: FakeRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = MemoryBlockStore()
+        data = b"signature record"
+        digest = store.put_bytes(data)
+        manifest = build_signature_manifest(
+            digest,
+            len(data),
+            "SHA256:someprintedkey",
+            OciDigest.of(b"a snapshot"),
+            Descriptor(media_type=MANIFEST_MEDIA_TYPE, digest=self.SUBJECT, size=42, artifact_type=ARTIFACT_TYPE),
+        )
+        upload = fake.upload_blob
+
+        def corrupt_record(blob: str, container: FakeContainer, layer: dict[str, Any]) -> FakeResponse:
+            response = upload(blob, container, layer)
+            if layer["digest"] == str(digest):
+                response.headers["Docker-Content-Digest"] = "sha256:" + "00" * 32
+            return response
+
+        monkeypatch.setattr(fake, "upload_blob", corrupt_record)
+        with pytest.raises(DistributionError, match="digest"):
+            await client.push_referrer(REFERENCE, manifest, store)
+        assert not fake.manifests
 
 
 class Paged(FakeRegistry):
