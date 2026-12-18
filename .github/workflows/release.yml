@@ -16,6 +16,11 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      registry:
+        image: registry:3
+        ports:
+          - "127.0.0.1:15987:5000"
     strategy:
       fail-fast: false
       matrix:
@@ -47,6 +52,8 @@ jobs:
         run: uv run --python ${{ matrix.python-version }} mypy src/boltzmann
 
       - name: Test
+        env:
+          PYBOLTZMANN_TEST_REGISTRY_PORT: "15987"
         run: uv run --python ${{ matrix.python-version }} pytest -m "not slow"
 
   # The corpus is published elsewhere and vendored here. Without this job the copy would drift, and
